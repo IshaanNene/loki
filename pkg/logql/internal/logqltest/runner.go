@@ -3,6 +3,7 @@ package logqltest
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -38,8 +39,8 @@ const (
 func RunScript(t *testing.T, name, script string) {
 	t.Helper()
 
-	stacks := newExecutionStacks(t, name)
-	runScriptWith(t, name, script, stacks, func(cmd evalCmd, exp expectations) {
+	stacks := newExecutionStacks(t)
+	runScriptWith(t, t.Fatalf, name, script, stacks, func(cmd evalCmd, exp expectations) {
 		runEval(t, name, stacks, cmd, exp)
 	})
 }
@@ -78,9 +79,9 @@ func runScript(t *testing.T, name, script string, stacks []executionStack) map[s
 	t.Helper()
 
 	outcomes := make(map[string][]evalOutcome, len(stacks))
-	runScriptWith(t, name, script, stacks, func(cmd evalCmd, exp expectations) {
+	runScriptWith(t, t.Fatalf, name, script, stacks, func(cmd evalCmd, exp expectations) {
 		for _, stack := range stacks {
-			outcome := evalOutcome{eval: cmd.label(), skipped: !stack.isEvalSupported(cmd, exp)}
+			outcome := evalOutcome{eval: cmd.label(), skipped: !stack.isEvalSupported(cmd, exp.forStack(stack.name()))}
 			if !outcome.skipped {
 				_, outcome.err = stack.eval(cmd)
 			}
@@ -93,7 +94,10 @@ func runScript(t *testing.T, name, script string, stacks []executionStack) map[s
 // runScriptWith parses script, loads its streams into every stack, and calls runEval for each of
 // its evals. Use runScript to compare how the evals end on the stacks; RunScript uses it to check
 // them against their expectations.
-func runScriptWith(t *testing.T, name, script string, stacks []executionStack, runEval func(cmd evalCmd, exp expectations)) {
+//
+// It calls fatalf with a message when the script is invalid, and runs no evals after it. fatalf
+// must not return; callers pass t.Fatalf.
+func runScriptWith(t *testing.T, fatalf func(format string, args ...any), name, script string, stacks []executionStack, runEval func(cmd evalCmd, exp expectations)) {
 	t.Helper()
 
 	streams := newStreamsParser()
@@ -134,72 +138,86 @@ func runScriptWith(t *testing.T, name, script string, stacks []executionStack, r
 			var err error
 			i, err = parseLoadBlock(streams, lines, i+1)
 			if err != nil {
-				t.Fatalf("%s: %v", name, err)
+				fatalf("%s: %v", name, err)
 			}
 			streamsChanged = true
 		case "eval":
 			cmd, err := parseEval(trimmed)
 			if err != nil {
-				t.Fatalf("%s: %v", name, err)
+				fatalf("%s: %v", name, err)
 			}
 			i++
-			expected := newExpectationsParser()
+			block := newEvalBlockParser()
 			i = consumeBlock(lines, i, func(content string) {
-				if err := expected.parse(content); err != nil {
-					t.Fatalf("%s: invalid expectation %q: %v", name, content, err)
+				if err := block.parse(content); err != nil {
+					fatalf("%s: invalid eval line %q: %v", name, content, err)
 				}
 			})
-			exp := expected.get()
+			cmd.limits = block.limits
+			exp := block.expected.get()
 			if err := exp.validate(); err != nil {
-				t.Fatalf("%s: eval %q: %v", name, cmd.query, err)
+				fatalf("%s: eval %q: %v", name, cmd.query, err)
 			}
 			refreshStreams()
 			runEval(cmd, exp)
 		default:
-			t.Fatalf("%s: unexpected command %q", name, fields[0])
+			fatalf("%s: unexpected command %q", name, fields[0])
 		}
 	}
 }
 
-// newExecutionStacks builds the execution stacks a script runs on. Each stack owns its querier.
-// The stacks read the script's shared stores.
-func newExecutionStacks(t *testing.T, scriptName string) []executionStack {
-	t.Helper()
-
-	must := func(stack *queryFrontendExecutionStack, err error) executionStack {
-		t.Helper()
-		require.NoErrorf(t, err, "%s: build query-frontend stack", scriptName)
-		return stack
-	}
-
-	return []executionStack{
-		// The engine runs straight over the querier.
-		newDirectTimestampFirstStack(t, directTimestampFirstStackName),
-		newDirectStreamFirstStack(t, directStreamFirstStackName),
-		newDirectDataObjStack(t, directDataObjStackName),
-
-		// The engine runs behind a query-frontend and a query-scheduler.
-		must(newQueryFrontendTimestampFirstStack(t, queryFrontendNoShardTimestampFirstStackName)),
-		must(newQueryFrontendTimestampFirstStack(t, queryFrontendShardTimestampFirstStackName, withQuerySharding())),
-		must(newQueryFrontendTimestampFirstStack(t, queryFrontendShardLoglineTimestampFirstStackName, withQuerySharding(), withLogline())),
-		must(newQueryFrontendStreamFirstStack(t, queryFrontendShardStreamFirstStackName)),
-		must(newQueryFrontendDataObjStack(t, queryFrontendShardDataObjStackName)),
-		must(newQueryFrontendDataObjAndChunkStack(t, queryFrontendShardDataObjAndChunkStackName)),
-		must(newQueryFrontendDataObjMetastoreGatewayStack(t, queryFrontendShardDataObjMetastoreGatewayStackName)),
-
-		// Every engine runs with max query series cutoff on.
-		must(newQueryFrontendTimestampFirstStack(t, queryFrontendNoShardMaxQuerySeriesCutoffStackName, withMaxQuerySeriesCutoff())),
-	}
+// evalBlockParser parses the indented lines under an `eval`: at most one `limits` line and the
+// expectations. The zero value is not usable; build one with newEvalBlockParser.
+type evalBlockParser struct {
+	expected  *expectationsParser
+	limits    evalLimits
+	hasLimits bool
 }
 
-// runEval runs cmd on each execution stack as its own subtest. A stack that does not support the
-// query skips its subtest (visible in the output) instead of being omitted.
+// newEvalBlockParser returns an evalBlockParser with no limits and no expectations.
+func newEvalBlockParser() *evalBlockParser {
+	return &evalBlockParser{expected: newExpectationsParser()}
+}
+
+// parse reads one trimmed line of an eval block. It returns an error for a second `limits` line, a
+// malformed `limits` line, or an invalid expectation.
+func (b *evalBlockParser) parse(content string) error {
+	if content != "limits" && !strings.HasPrefix(content, "limits ") {
+		return b.expected.parse(content)
+	}
+	if b.hasLimits {
+		return fmt.Errorf("a second `limits` line in one eval: put all the limits of one eval on one line")
+	}
+	limits, err := parseLimits(content)
+	if err != nil {
+		return err
+	}
+	b.limits, b.hasLimits = limits, true
+	return nil
+}
+
+// newExecutionStacks builds the execution stacks a script runs on. Each stack owns its querier.
+// The stacks read the script's shared stores.
+func newExecutionStacks(t *testing.T) []executionStack {
+	t.Helper()
+
+	stacks := make([]executionStack, 0, len(stackDefs))
+	for _, d := range stackDefs {
+		stacks = append(stacks, d.build(t, d.name))
+	}
+	return stacks
+}
+
+// runEval runs cmd on each execution stack as its own subtest, and checks it against the expectation
+// of that stack. A stack that does not support the query skips its subtest (visible in the output)
+// instead of being omitted.
 func runEval(t *testing.T, name string, stacks []executionStack, cmd evalCmd, exp expectations) {
 	t.Helper()
 
 	t.Run(cmd.label(), func(t *testing.T) {
 		for _, stack := range stacks {
 			t.Run(stack.name(), func(t *testing.T) {
+				exp := exp.forStack(stack.name())
 				if !stack.isEvalSupported(cmd, exp) {
 					t.Skipf("%s: stack does not support this query", stack.name())
 				}
@@ -212,8 +230,8 @@ func runEval(t *testing.T, name string, stacks []executionStack, cmd evalCmd, ex
 }
 
 // effectiveEpsilon returns the floating point comparison tolerance for stackName: the value set
-// by an `expect values-toleration <epsilon> on "<stack>"` directive if the eval has one for this
-// stack, or defaultEpsilon otherwise.
+// by an `expect values-toleration <epsilon> on <stacks>` directive if the eval has one that covers
+// this stack, or defaultEpsilon otherwise.
 func effectiveEpsilon(exp expectations, stackName string) float64 {
 	if v, ok := exp.valuesToleration[stackName]; ok {
 		return v
@@ -227,18 +245,10 @@ func effectiveEpsilon(exp expectations, stackName string) float64 {
 func assertResult(t *testing.T, name string, cmd evalCmd, exp expectations, res logqlmodel.Result, err error, queryShardingEnabled, streamFirstEnabled, isValueComparisonSkipped bool, epsilon float64) {
 	t.Helper()
 
-	if exp.fail {
-		require.Errorf(t, err, "%s: expected query %q to fail", name, cmd.query)
-		switch exp.failKind {
-		case failMsg:
-			require.Contains(t, err.Error(), exp.failText, "%s: failure message", name)
-		case failRegex:
-			require.Regexp(t, exp.failText, err.Error(), "%s: failure regex", name)
-		}
+	require.NoError(t, checkError(name, cmd, exp, err))
+	if exp.fail != nil {
 		return
 	}
-
-	require.NoError(t, err, "%s: query %q", name, cmd.query)
 	require.NoError(t, compareResult(name, cmd, exp, res.Data, isValueComparisonSkipped, epsilon))
 
 	if queryShardingEnabled && isQueryShardingSupported(cmd.query) {
@@ -263,6 +273,34 @@ func assertResult(t *testing.T, name string, cmd evalCmd, exp expectations, res 
 			"%s: query %q expected to run timestamp-first, got %d stream-first queries",
 			name, cmd.query, res.Statistics.Summary.StreamFirstQueries)
 	}
+}
+
+// checkError checks whether the query failed as exp expects. It returns nil when err is the expected
+// failure, or when err is nil and exp expects a result. It returns a descriptive error otherwise.
+func checkError(name string, cmd evalCmd, exp expectations, err error) error {
+	if exp.fail == nil {
+		if err != nil {
+			return fmt.Errorf("%s: query %q failed: %w", name, cmd.query, err)
+		}
+		return nil
+	}
+
+	want := *exp.fail
+	if err == nil {
+		return fmt.Errorf("%s: expected query %q to fail", name, cmd.query)
+	}
+	switch want.kind {
+	case failMsg:
+		if !strings.Contains(err.Error(), want.text) {
+			return fmt.Errorf("%s: query %q failure mismatch: want a message containing %q, got %q", name, cmd.query, want.text, err)
+		}
+	case failRegex:
+		// The parser rejects a pattern that does not compile.
+		if !regexp.MustCompile(want.text).MatchString(err.Error()) {
+			return fmt.Errorf("%s: query %q failure mismatch: want a message matching %q, got %q", name, cmd.query, want.text, err)
+		}
+	}
+	return nil
 }
 
 // parseLoadBlock consumes a load command's indented data lines into p, returning the index of the

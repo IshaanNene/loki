@@ -27,7 +27,7 @@ The Loki chart supports three methods of deployment:
 By default, the chart installs in [Monolithic](https://grafana.com/docs/loki/<LOKI_VERSION>/setup/install/helm/install-monolithic/) mode (`deploymentMode: Monolithic`). For production at scale, we recommend deploying Loki in *microservices* (`deploymentMode: Distributed`) mode, or in *HA Monolithic* mode for high availability with less operational complexity. Both Monolithic and HA Monolithic use `deploymentMode: Monolithic`; HA Monolithic is a configuration pattern (multiple replicas and HA-oriented settings) rather than a separate `deploymentMode` value. To understand the differences between deployment methods, see the [Loki deployment modes](https://grafana.com/docs/loki/<LOKI_VERSION>/get-started/deployment-modes/) documentation.
 
 {{< admonition type="note" >}}
-Simple Scalable Deployment (SSD) mode is being deprecated and removed in Loki 4.0. HA Monolithic and Microservices are the replacements for SSD. If you are still running Loki in SSD mode, migrate to [distributed mode](https://grafana.com/docs/loki/<LOKI_VERSION>/setup/migrate/ssd-to-distributed/) or [HA monolithic mode](https://grafana.com/docs/loki/<LOKI_VERSION>/setup/migrate/ssd-to-ha-monolithic/) before upgrading to Loki 4.0.
+Simple Scalable Deployment (SSD) mode was removed in Loki 4.0. HA Monolithic and Microservices are the replacements for SSD. If you are upgrading from SSD mode, migrate to [distributed mode](https://grafana.com/docs/loki/<LOKI_VERSION>/setup/migrate/ssd-to-distributed/) or [HA monolithic mode](https://grafana.com/docs/loki/<LOKI_VERSION>/setup/migrate/ssd-to-ha-monolithic/) before upgrading to Loki 4.0.
 {{< /admonition >}}
 
 ## Zone-aware replication
@@ -131,6 +131,8 @@ If the gateway is enabled, Grafana and log shipping agents, such as Grafana Allo
 If NetworkPolicies are enabled, they are more restrictive if the gateway is enabled.
 
 An experimental Envoy-based gateway implementation is also available. Set `gateway.type: envoy` to use it instead of nginx. The Envoy gateway provides the same Loki API routing and deployment-mode support as the nginx gateway, with additional authentication options (JWT validation, client certificate mapping). Its configuration values under `gateway.envoyConfig` may change in minor chart releases. See the chart's [README](https://github.com/grafana-community/helm-charts/tree/main/charts/loki#gateway-proxy) for full Envoy gateway documentation.
+
+Neither gateway routes Loki's operational endpoints (`/flush`, `/ingester/*`, `/ring` and per-component ring pages, `/memberlist`, `/config`), since Loki does not check tenants on them. With `loki.tenants` set, the Loki UI under `/ui/` is likewise only routed for a dedicated gateway admin (`gateway.admin`), since the UI itself has no per-tenant authorization. See the chart's [README](https://github.com/grafana-community/helm-charts/tree/main/charts/loki#gateway-admin) for full configuration details.
 
 ## Caching
 
