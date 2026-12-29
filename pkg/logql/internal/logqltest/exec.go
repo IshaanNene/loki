@@ -3,15 +3,20 @@ package logqltest
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/grafana/dskit/flagext"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/grafana/loki/v3/pkg/logql"
 	logqlmodel "github.com/grafana/loki/v3/pkg/logql/model"
 	"github.com/grafana/loki/v3/pkg/logql/syntax"
+	"github.com/grafana/loki/v3/pkg/util/httpreq"
 	"github.com/grafana/loki/v3/pkg/util/validation"
 )
 
@@ -29,21 +34,103 @@ const (
 	queryFrontendNoShardMaxQuerySeriesCutoffStackName  = "query-frontend + query-scheduler (no sharding, timestamp-first, max query series cutoff)"
 )
 
-var (
-	stackNames = []string{
-		directTimestampFirstStackName,
-		directStreamFirstStackName,
-		queryFrontendNoShardTimestampFirstStackName,
-		queryFrontendShardTimestampFirstStackName,
-		queryFrontendShardLoglineTimestampFirstStackName,
-		queryFrontendShardStreamFirstStackName,
-		directDataObjStackName,
-		queryFrontendShardDataObjStackName,
-		queryFrontendShardDataObjAndChunkStackName,
-		queryFrontendShardDataObjMetastoreGatewayStackName,
-		queryFrontendNoShardMaxQuerySeriesCutoffStackName,
+// stackDef defines one execution stack.
+type stackDef struct {
+	name    string
+	direct  bool // no query-frontend
+	sharded bool // query sharding is on
+	build   func(t *testing.T, name string) executionStack
+}
+
+// stackDefs defines every execution stack a script runs on, in subtest order.
+var stackDefs = []stackDef{
+	// The engine runs straight over the querier.
+	{name: directTimestampFirstStackName, direct: true, build: buildDirect(newDirectTimestampFirstStack)},
+	{name: directStreamFirstStackName, direct: true, build: buildDirect(newDirectStreamFirstStack)},
+	{name: directDataObjStackName, direct: true, build: buildDirect(newDirectDataObjStack)},
+
+	// The engine runs behind a query-frontend and a query-scheduler.
+	{name: queryFrontendNoShardTimestampFirstStackName, build: buildQueryFrontend(newQueryFrontendTimestampFirstStack)},
+	{name: queryFrontendShardTimestampFirstStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendTimestampFirstStack, withQuerySharding())},
+	{name: queryFrontendShardLoglineTimestampFirstStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendTimestampFirstStack, withQuerySharding(), withLogline())},
+	{name: queryFrontendShardStreamFirstStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendStreamFirstStack)},
+	{name: queryFrontendShardDataObjStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendDataObjStack)},
+	{name: queryFrontendShardDataObjAndChunkStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendDataObjAndChunkStack)},
+	{name: queryFrontendShardDataObjMetastoreGatewayStackName, sharded: true, build: buildQueryFrontend(newQueryFrontendDataObjMetastoreGatewayStack)},
+
+	// Every engine runs with max query series cutoff on.
+	{name: queryFrontendNoShardMaxQuerySeriesCutoffStackName, build: buildQueryFrontend(newQueryFrontendTimestampFirstStack, withMaxQuerySeriesCutoff())},
+}
+
+// buildDirect returns the stackDef build function that calls newStack with opts.
+func buildDirect(newStack func(*testing.T, string, ...stackOption) *directExecutionStack, opts ...stackOption) func(*testing.T, string) executionStack {
+	return func(t *testing.T, name string) executionStack {
+		t.Helper()
+		return newStack(t, name, opts...)
 	}
+}
+
+// buildQueryFrontend returns the stackDef build function that calls newStack with opts, and fails
+// the test on an error.
+func buildQueryFrontend(newStack func(*testing.T, string, ...stackOption) (*queryFrontendExecutionStack, error), opts ...stackOption) func(*testing.T, string) executionStack {
+	return func(t *testing.T, name string) executionStack {
+		t.Helper()
+		stack, err := newStack(t, name, opts...)
+		require.NoErrorf(t, err, "build stack %q", name)
+		return stack
+	}
+}
+
+// stackGroup is a name a script can use for several stacks at once.
+type stackGroup struct {
+	name     string
+	contains func(stackDef) bool
+}
+
+// stackGroups defines every stack group. The unsharded group includes the direct stacks, which never
+// shard.
+var stackGroups = []stackGroup{
+	{"direct", func(d stackDef) bool { return d.direct }},
+	{"query-frontend", func(d stackDef) bool { return !d.direct }},
+	{"sharded", func(d stackDef) bool { return d.sharded }},
+	{"unsharded", func(d stackDef) bool { return !d.sharded }},
+}
+
+var (
+	stackNames      = namesOfStacks(func(stackDef) bool { return true })
+	stackGroupNames = namesOfGroups()
 )
+
+// namesOfStacks returns the names of the stacks that match, in stackDefs order.
+func namesOfStacks(match func(stackDef) bool) []string {
+	var names []string
+	for _, d := range stackDefs {
+		if match(d) {
+			names = append(names, d.name)
+		}
+	}
+	return names
+}
+
+// namesOfGroups returns the names of every stack group, in stackGroups order.
+func namesOfGroups() []string {
+	names := make([]string, 0, len(stackGroups))
+	for _, g := range stackGroups {
+		names = append(names, g.name)
+	}
+	return names
+}
+
+// stacksInGroup returns the names of the stacks in group, in stackNames order. It returns nil for
+// an unknown group.
+func stacksInGroup(group string) []string {
+	for _, g := range stackGroups {
+		if g.name == group {
+			return namesOfStacks(g.contains)
+		}
+	}
+	return nil
+}
 
 // splitDataObjStart is the data-object start time of the stack that reads both data objects and
 // chunks, as an offset from epoch. The stack reads the samples before it from chunks and the rest
@@ -177,22 +264,130 @@ func newDataObjQuerierFunc(dataObjQueryStart time.Time, opts ...scriptQuerierOpt
 	}
 }
 
+// runningEvalLimits holds the limits of the eval that is running. It is safe for concurrent use.
+type runningEvalLimits struct {
+	limits atomic.Pointer[evalLimits]
+}
+
+// newRunningEvalLimits returns a runningEvalLimits with no eval running.
+func newRunningEvalLimits() *runningEvalLimits {
+	return &runningEvalLimits{}
+}
+
+// set replaces the current limits and returns a function that clears them unconditionally.
+func (r *runningEvalLimits) set(limits evalLimits) (reset func()) {
+	r.limits.Store(&limits)
+	return func() { r.limits.Store(nil) }
+}
+
+// get returns the limits of the running eval, or the zero evalLimits when no eval is running or r
+// is nil.
+func (r *runningEvalLimits) get() evalLimits {
+	if r == nil {
+		return evalLimits{}
+	}
+	if l := r.limits.Load(); l != nil {
+		return *l
+	}
+	return evalLimits{}
+}
+
+// evalTagKey identifies the originating eval in request query tags.
+const evalTagKey = "logqltest_eval"
+
+// evalRegistry holds the limits of the evals a query-frontend stack is running, by eval.
+type evalRegistry struct {
+	mu     sync.Mutex
+	next   int
+	limits map[string]evalLimits
+}
+
+// newEvalRegistry returns an evalRegistry with no eval.
+func newEvalRegistry() *evalRegistry {
+	return &evalRegistry{limits: map[string]evalLimits{}}
+}
+
+// register stores limits under a new eval ID. It returns the identifying query tag and a function
+// that removes that registration.
+func (r *evalRegistry) register(limits evalLimits) (tag string, release func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.next++
+	id := strconv.Itoa(r.next)
+	r.limits[id] = limits
+	return evalTagKey + "=" + id, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.limits, id)
+	}
+}
+
+// lookup returns the limits of the eval that tags name. It returns an error when tags name no eval,
+// or an eval that has ended.
+func (r *evalRegistry) lookup(tags string) (evalLimits, error) {
+	kvs := httpreq.TagsToKeyValues(tags)
+	for i := 0; i+1 < len(kvs); i += 2 {
+		if key, _ := kvs[i].(string); key != evalTagKey {
+			continue
+		}
+		id, _ := kvs[i+1].(string)
+
+		r.mu.Lock()
+		limits, ok := r.limits[id]
+		r.mu.Unlock()
+		if !ok {
+			return evalLimits{}, fmt.Errorf("the request names eval %q, which is not running", id)
+		}
+		return limits, nil
+	}
+	return evalLimits{}, fmt.Errorf("the request has no %q query tag (tags: %q)", evalTagKey, tags)
+}
+
 // execLimits are the limits an execution stack runs queries with. They apply to every tenant. The
-// query timeout is high enough that no script reaches it. The series limit is the default limit of
-// a tenant, unless maxQuerySeries sets another.
+// query timeout is high enough that no script reaches it. MaxQuerySeries uses the selected eval's
+// positive override, then the positive stack limit, then the tenant default. A pinned eval replaces
+// the running eval.
 type execLimits struct {
 	streamFirstExecutionEnabled bool
 	maxQuerySeries              int
+	runningEval                 *runningEvalLimits
+	pinnedEval                  *evalLimits
+}
+
+// newExecLimits returns the limits of a stack built with o. They take the limits of the running
+// eval from runningEval.
+func newExecLimits(o stackOptions, streamFirstExecutionEnabled bool, runningEval *runningEvalLimits) execLimits {
+	return execLimits{streamFirstExecutionEnabled: streamFirstExecutionEnabled, maxQuerySeries: o.maxQuerySeries, runningEval: runningEval}
+}
+
+// withEval returns a copy of the limits that uses eval in place of the running eval's limits.
+func (l execLimits) withEval(eval evalLimits) execLimits {
+	l.pinnedEval = &eval
+	return l
+}
+
+// currentEval returns the limits of the eval: the pinned ones, else those of the running eval.
+func (l execLimits) currentEval() evalLimits {
+	if l.pinnedEval != nil {
+		return *l.pinnedEval
+	}
+	return l.runningEval.get()
 }
 
 func (l execLimits) MaxQuerySeries(string) int {
+	if v := l.currentEval().maxQuerySeries; v > 0 {
+		return v
+	}
 	if l.maxQuerySeries > 0 {
 		return l.maxQuerySeries
 	}
 	return defaultMaxQuerySeries()
 }
 
-func (execLimits) MaxQueryIntermediateSeries(string) int { return 0 }
+func (l execLimits) MaxQueryIntermediateSeries(string) int {
+	return l.currentEval().maxQueryIntermediateSeries
+}
 
 func (execLimits) MaxQueryRange(context.Context, string) time.Duration { return 0 }
 

@@ -14,7 +14,7 @@ in the `grafana/loki-toolbox` repository.
 
 ## Commands
 
-A script is a sequence of `load`, `clear`, and `eval` commands. Blank lines separate blocks, and
+A script is a sequence of `load`, `clear` and `eval` commands. Blank lines separate blocks, and
 `#` starts a comment (ignored to end of line, except inside `"…"` or `` `…` `` quotes).
 
 ### `clear`
@@ -71,6 +71,29 @@ eval select from <t0> to <t1> <forward|backward> <logql>
   below).
 - Expected results follow on indented lines. The block ends at a blank line, a dedented line,
   or EOF.
+
+### `limits`
+
+A `limits` line inside an `eval` block sets per-tenant limits for that eval only:
+
+```
+eval instant at 60s count_over_time({app=~"a|b|c"}[1m])
+  limits max_query_series=2
+  expect fail msg: maximum number of series (2) reached
+```
+
+- Pairs are `<key>=<value>`, space-separated, all on one line. Every value is a positive integer.
+- Known keys: `max_query_series` and `max_query_intermediate_series`. Loki never applies an
+  intermediate series limit below the series limit, so set both to fail a query on the intermediate one.
+- `max_query_intermediate_series` is a per-job limit, so a sharded stack counts per shard while a
+  direct stack counts the whole query. Pick a limit that fails (or passes) however the series spread
+  over the shards. The harness makes four shards for every 8-hour index split a query's range
+  crosses, so `n` series always leave some shard holding at least `ceil(n / shards)`. A window of a
+  minute or two crosses at most one boundary, which is eight shards; a longer window needs its own
+  bound.
+- The limits apply on every stack, in the querier and in the query-frontend, and replace the
+  stack's own limit for that eval.
+- An unknown or repeated key, or a second `limits` line in the same block, fails the script.
 
 ## Expected results
 
@@ -165,7 +188,9 @@ The flag applies to log-selection queries only, so metric results are untouched.
 
 Every `eval` must assert exactly one kind of result — series, log streams, a scalar,
 `expect empty`, or `expect fail`; otherwise the harness errors (a forgotten expected block would
-otherwise pass vacuously on an empty result).
+otherwise pass vacuously on an empty result). This result is the default of the eval. `expect fail`
+lines [scoped to some stacks](#failures-on-some-stacks) can be added to it, or replace it when they
+cover every stack.
 
 ### Log-selection window
 
@@ -215,15 +240,54 @@ eval instant at 60s count_over_time({app="missing"}[1m])
 
 ### Failure assertions
 
-To assert that a query fails (at parse or evaluation time), give the query a single expected
-line:
+To assert that a query fails on every stack (at parse or evaluation time), use `expect fail`:
 
 ```
 eval instant at 0s count_over_time({app="foo"})
   expect fail
 ```
 
-Optionally match the error: `expect fail msg: <substring>` or `expect fail regex: <re>`.
+Optionally match the error: `expect fail msg: <substring>` or `expect fail regex: <re>`. An eval
+takes one such line, plus any that are scoped to some stacks.
+
+#### Failures on some stacks
+
+A query can legitimately fail on some [execution stacks](#execution-stacks) only, or fail with
+different messages. For example, each shard counts its own series against a limit. Name the stacks
+before the message:
+
+```
+expect fail [on <stacks>] [msg: <substring> | regex: <re>]
+```
+
+`<stacks>` is an exact stack name in double quotes, or one of these groups:
+
+| Group | Stacks |
+|---|---|
+| `direct` | the `direct (…)` stacks |
+| `query-frontend` | the `query-frontend + query-scheduler (…)` stacks |
+| `sharded` | the query-frontend stacks with sharding |
+| `unsharded` | the direct stacks and the query-frontend stacks without sharding |
+
+Here the unsharded stacks fail, and the sharded stacks return `{} 3`:
+
+```
+eval instant at 60s count(count_over_time({app=~"a|bar|db"}[1m]))
+  limits max_query_series=1 max_query_intermediate_series=2
+  expect fail on unsharded msg: maximum number of intermediate series (2) reached
+  {} 3
+```
+
+- The unscoped expectation is the default. It applies to every stack that no scoped line covers.
+- A scoped line replaces the default for its stacks. The order of the lines has no effect.
+- Two scoped lines can't cover the same stack, even when one names a group and the other a stack.
+- Every stack needs an expectation, and a default that no stack uses is an error. So leave the
+  default out when the scoped lines cover every stack, and only then.
+- The query-frontend stacks skip an eval that expects a scalar. So a scalar default is also unused,
+  and an error, when the scoped lines cover every direct stack.
+- The stacks come before the message. A message that ends in ` on <group>` or ` on "<stack>"` is an
+  error.
+- `expect values-toleration` and `skip values-comparison` can't name a stack that expects a failure.
 
 ### Ordered results
 
@@ -239,19 +303,22 @@ eval instant at 60s sort(count_over_time({app=~"a|b"}[1m]))
 
 `expect ordered` is instant-only; use distinct, non-`NaN` values so the order is unambiguous.
 
-### Relaxing or skipping value comparison on one stack
+### Relaxing or skipping value comparison on some stacks
 
 Every query runs on multiple [execution stacks](#execution-stacks). Loosen the comparison, or skip
-it, when one stack legitimately returns different values. Keep every other stack exact.
+it, when some stacks legitimately return different values. Keep every other stack exact.
 
-`expect values-toleration <epsilon> on "<stack>"` compares values on the named stack, but with
+Both directives take `<stacks>`: an exact stack name in double quotes, or a
+[stack group](#failures-on-some-stacks).
+
+`expect values-toleration <epsilon> on <stacks>` compares values on the named stacks, but with
 `<epsilon>` in place of the default `1e-9` tolerance. Use this when a stack's result is
 approximate, but the query still exercises a real assertion — e.g. a sharded query whose value goes
 through a probabilistic sketch:
 
 ```
 eval instant at 60s quantile_over_time(0.5, {app="a"} | logfmt | unwrap v [1m]) by (pod)
-  expect values-toleration 0.02 on "query-frontend + query-scheduler (sharding, timestamp-first)"
+  expect values-toleration 0.02 on sharded
   {pod="1"} 3
   {pod="2"} 15
 ```
@@ -259,18 +326,19 @@ eval instant at 60s quantile_over_time(0.5, {app="a"} | logfmt | unwrap v [1m]) 
 - `<epsilon>` is a plain positive, finite number, the same dual absolute/relative bound the
   default `1e-9` uses: a match if the absolute difference is within `<epsilon>`, or the
   difference relative to the larger magnitude is.
-- May repeat for multiple stacks, one directive per stack.
+- May repeat with other stacks. Two directives can't cover the same stack, even when one names a
+  group and the other a stack.
 
-`skip values-comparison on "<stack>"` drops the value check entirely for the named stack:
+`skip values-comparison on <stacks>` drops the value check entirely for the named stacks:
 
 ```
 eval instant at 60s some_query_with_a_nondeterministic_value({app="a"}[1m])
-  skip values-comparison on "query-frontend + query-scheduler (sharding, timestamp-first)"
+  skip values-comparison on sharded
   {app="a"} 3
 ```
 
-- `<stack>` is the exact stack name, in double quotes.
-- The named stack still runs the query, must not error, and is still checked for series/stream
+- May repeat with other stacks, under the same rule: two directives can't cover the same stack.
+- A named stack still runs the query, must not error, and is still checked for series/stream
   count, sample/line count, timestamps, and categorized labels. Only the float value comparison
   (or, for a log-selection query, the log line text) is skipped.
 
@@ -318,9 +386,10 @@ for empty data. The logline stack runs without an ingester, Kafka builder servic
 Every stack runs with the default series limit of a tenant, which no script reaches.
 
 A stack with another stack-wide series limit is built with a `stackOption` such as
-`withMaxQuerySeries` (`exec.go`). A limit that makes some queries fail can't be checked against the
-eval expectations, so don't add such a stack to `stackNames` and `newExecutionStacks`. Compare how
-each eval ends on two stacks instead, with `runScript`, as
+`withMaxQuerySeries` (`exec.go`). A stack-wide limit that makes some queries fail would
+need a scoped `expect fail` line in every eval that reaches it, so don't add such a stack to
+`stackDefs`. Compare how each eval ends on two stacks instead, with
+`runScript`, as
 `TestLogQLScripts_ShouldEndEveryEvalTheSameWayOnTheDirectAndUnshardedQueryFrontendStacks` does.
 `TestLogQLScripts_ShouldNotChangeAnyOutcomeWithTheMaxQuerySeriesCutoff` does the same with
 max query series cutoff disabled and enabled.
